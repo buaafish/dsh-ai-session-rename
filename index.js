@@ -5,9 +5,8 @@
  *  - POST /api/ai-session-rename  -> returns a title generated from the session's own log
  *  - session_rename_ai tool       -> generates that title and applies it to the calling session
  *
- * Reading the log and generating the title are separate steps (`readSessionInput`
- * then `generateTitle`) so the Session is only touched inside the synchronous
- * inspect window, never after it.
+ * Reading the log and generating the title are separate steps so the
+ * observation lease is released before the model call starts.
  *
  * The conversation goes in whole: every human message at full length, no
  * excerpt cap. Only the output side stays bounded so one call cannot run away.
@@ -24,10 +23,36 @@ export const inject = ['connection', 'llm', 'sessionQuery', 'tools']
 const ROUTE_PATH = '/api/ai-session-rename'
 const PURPOSE_LABEL = 'ai-session-rename'
 
-/** Only the output side stays bounded. */
-const MAX_OUTPUT_TOKENS = 96
+/**
+ * Bounded, but with headroom for reasoning models: their thinking tokens
+ * count against the same budget, and 96 left none for the title line.
+ */
+const MAX_OUTPUT_TOKENS = 512
 const TIMEOUT_MS = 45000
 const MAX_TITLE_CHARS = 24
+
+/** Lowest first: a title needs no deep reasoning, so prefer the cheapest effort. */
+const EFFORT_PREFERENCE = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+
+/**
+ * The cheapest reasoning effort this model accepts, else its default, else
+ * the adapter's first listed effort. Never forces an effort the model
+ * rejects: `prepareCall` validation rejects unsupported explicit efforts.
+ */
+function cheapestEffort(model) {
+  const reasoning = model?.reasoning
+  const ids = Array.isArray(reasoning?.efforts)
+    ? reasoning.efforts.map(effort => effort?.id).filter(id => typeof id === 'string' && id.length > 0)
+    : []
+  if (ids.length === 0) return undefined
+  for (const preferred of EFFORT_PREFERENCE) {
+    if (ids.includes(preferred)) return preferred
+  }
+  if (typeof reasoning.defaultEffort === 'string' && ids.includes(reasoning.defaultEffort)) {
+    return reasoning.defaultEffort
+  }
+  return ids[0]
+}
 
 const SYSTEM_PROMPT = [
   'You name a chat session from what it was about.',
@@ -120,9 +145,9 @@ function routeOf(ctx, session) {
 }
 
 /**
- * Read what generation needs from one live or prepared Session.
- * Synchronous on purpose: `sessionQuery.inspectSession` may only read inside
- * its getter's call, before the detached Session is released.
+ * Read what generation needs from the calling (live) Session. Used by the
+ * `session_rename_ai` tool path; the HTTP route reads through
+ * `sessionQuery.observeSession` instead.
  * @returns `{ sessionId, prompts, route }`
  */
 function readSessionInput(ctx, session) {
@@ -156,7 +181,7 @@ async function generateTitle(ctx, input, signal) {
       { ...input.route, maxTokens: MAX_OUTPUT_TOKENS, temperature: 0.2 },
       combined,
       (controls, model) => {
-        const effort = model.reasoning?.efforts?.[0]?.id
+        const effort = cheapestEffort(model)
         return effort === undefined ? controls : { ...controls, reasoningEffort: effort }
       },
     )
@@ -185,7 +210,11 @@ async function generateTitle(ctx, input, signal) {
   if (kind === 'error') {
     throw fail('model-error', '模型调用失败，没有返回标题。', messageOf(finish?.failure))
   }
-  if (kind === 'max-tokens') throw fail('output-limit', '标题生成撞到了输出上限，没能写完一行标题。')
+  // A truncated stream still counts when the model already wrote the title
+  // line; only a budget fully consumed by reasoning is a real failure.
+  if (kind === 'max-tokens' && text.trim().length === 0) {
+    throw fail('output-limit', '标题生成撞到了输出上限，没能写完一行标题。')
+  }
   if (kind === 'tool-calls') throw fail('not-text', '模型没有直接给标题，而是尝试调用工具；标题必须是一行纯文本。')
   const title = titleFromOutput(text)
   if (title === undefined) throw fail('empty-title', '模型返回了空标题。')
@@ -193,23 +222,55 @@ async function generateTitle(ctx, input, signal) {
 }
 
 /**
+ * Fold prompts and the last model route out of one raw event log.
+ * `user/message` events carry the human prompt; the latest `request/header`
+ * event carries the route this session actually requested.
+ */
+function inputFromEvents(sessionId, events) {
+  const prompts = []
+  let route
+  for (const event of events ?? []) {
+    if (event?.type === 'user/message') {
+      const message = event.data
+      if (message?.role !== 'user' || message.source?.kind !== 'user') continue
+      const text = textOf(message)
+      if (text.length > 0) prompts.push(text)
+    } else if (event?.type === 'request/header') {
+      const config = event.data?.header?.config
+      if (config?.provider && config.model) route = { provider: config.provider, model: config.model }
+    }
+  }
+  return { sessionId, prompts, route }
+}
+
+/**
  * Read one session's input, translating the lookup's own failures.
- * `inspectSession` rejects for an unknown id and for a session that cannot be
- * resumed; both used to surface as English platform text.
+ * `observeSession` resolves live, prepared, and persisted sessions alike and
+ * rejects for an unknown id; both failure shapes used to surface as English
+ * platform text.
  */
 async function inspectSession(ctx, sessionId, signal) {
+  let observation
   try {
-    return await ctx.sessionQuery.inspectSession(
-      sessionId,
-      session => readSessionInput(ctx, session),
-      signal,
-    )
+    observation = await ctx.sessionQuery.observeSession(sessionId, { signal })
   } catch (error) {
     const detail = messageOf(error)
     if (/not found|no such session|unknown session/i.test(detail)) {
       throw fail('session-not-found', '找不到这个会话，它可能已经被删除了。', detail)
     }
     throw fail('session-unavailable', '读不到这个会话的内容，它可能正忙或者已经关闭。', detail)
+  }
+  try {
+    const input = inputFromEvents(sessionId, observation.events)
+    if (input.route === undefined) {
+      const selection = ctx.get('agentDefaultModel')?.currentSelection?.()
+      if (selection?.provider && selection.model) {
+        input.route = { provider: selection.provider, model: selection.model }
+      }
+    }
+    return input
+  } finally {
+    observation.dispose?.()
   }
 }
 
